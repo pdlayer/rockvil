@@ -1,0 +1,42 @@
+plugins {
+    id "java"
+    id "fabric-loom" version "1.17.12"
+}
+
+group = "com.pdlayer"
+version = "0.1.0"
+
+base {
+    archivesName = "rockvil"
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:26.2"
+    implementation "net.fabricmc:fabric-loader:0.19.3"
+
+    implementation "org.rocksdb:rocksdbjni:10.2.1"
+    include "org.rocksdb:rocksdbjni:10.2.1"
+}
+
+loom {
+    noIntermediateMappings()
+}
+
+processResources {
+    inputs.property "version", project.version
+
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+    options.release = 25
+}

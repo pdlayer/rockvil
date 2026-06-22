@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "rockvil",
+  "version": "${version}",
+  "name": "Rockvil",
+  "description": "Native RocksDB + zstd world storage for Minecraft worlds.",
+  "authors": [
+    "pdlayer"
+  ],
+  "license": "BSD-3-Clause",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.pdlayer.rockvil.RockvilMod"
+    ],
+    "server": [
+      "com.pdlayer.rockvil.RockvilServerMod"
+    ]
+  },
+  "mixins": [
+    "rockvil.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "26.2",
+    "java": ">=25"
+  },
+  "breaks": {
+    "c2me": "*"
+  }
+}

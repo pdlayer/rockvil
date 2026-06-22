@@ -1,0 +1,34 @@
+# Gradle
+.gradle/
+build/
+out/
+
+# Local Minecraft/Fabric run data
+run/
+
+# Local reverse-engineering artifacts
+/tools/
+/decompiled/
+
+# IDE/editor state
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# JVM/build leftovers
+*.class
+*.log
+hs_err_pid*
+replay_pid*
+*.hprof
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Keep Gradle wrapper files versioned
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
