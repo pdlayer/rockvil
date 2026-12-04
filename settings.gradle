@@ -1,8 +1,15 @@
 pluginManagement {
     repositories {
         maven { url = "https://maven.fabricmc.net/" }
-        mavenCentral()
+        // Google's official mirror of Maven Central. GitHub Actions runners share IPs and
+        // regularly get HTTP 429 from repo.maven.apache.org, which fails the build outright.
+        maven {
+            name = "MavenCentralMirror"
+            url = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
         gradlePluginPortal()
+        // Real Central last, only for anything the mirror does not have yet.
+        mavenCentral { name = "MavenCentralFallback" }
     }
 }
 
@@ -10,7 +17,11 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
     repositories {
         maven { url = "https://maven.fabricmc.net/" }
-        mavenCentral()
+        maven {
+            name = "MavenCentralMirror"
+            url = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
+        mavenCentral { name = "MavenCentralFallback" }
     }
 }
 

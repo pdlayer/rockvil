@@ -6,6 +6,20 @@ plugins {
 group = "com.pdlayer"
 version = providers.gradleProperty("mod_version").getOrElse("0.1.0")
 
+// Loom adds its own Maven Central repository to the project. GitHub Actions runners share IPs
+// and regularly get HTTP 429 from repo.maven.apache.org, so every Central repository is pointed
+// at Google's official mirror instead. The real Central stays last as a fallback for anything
+// the mirror does not have yet.
+def centralMirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+repositories.withType(MavenArtifactRepository).configureEach { repo ->
+    if (repo.name != "MavenCentralFallback" && repo.url.toString().startsWith("https://repo.maven.apache.org/maven2")) {
+        repo.url = centralMirror
+    }
+}
+repositories {
+    mavenCentral { name = "MavenCentralFallback" }
+}
+
 base {
     archivesName = "rockvil"
 }
