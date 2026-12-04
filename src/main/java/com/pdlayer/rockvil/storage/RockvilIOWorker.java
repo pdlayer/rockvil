@@ -14,6 +14,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
@@ -45,6 +47,10 @@ import org.slf4j.LoggerFactory;
  *   older RocksDB value.</li>
  *   <li>The read cache only holds values read from RocksDB. A store invalidates the key, and a
  *   cache entry is only kept if no write for that key was pending when its read was started.</li>
+ *   <li>Every public operation is admitted under the read side of {@link #lifecycle} and registered
+ *   in {@link #pendingOperations} before the lock is released. {@link #close()} flips
+ *   {@link #closed} under the write side, so after that point no new operation can start, and every
+ *   admitted one is already visible to the wait loop before RocksDB is released.</li>
  * </ul>
  */
 public final class RockvilIOWorker extends IOWorker {
@@ -65,7 +71,9 @@ public final class RockvilIOWorker extends IOWorker {
     private final ConcurrentHashMap<RecordKey, CompletableFuture<byte[]>> readCache = new ConcurrentHashMap<>();
     private final Queue<RecordKey> readCacheOrder = new ConcurrentLinkedQueue<>();
     private final AtomicInteger readCacheOrderSize = new AtomicInteger();
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
+    private final CompletableFuture<Void> closeCompletion = new CompletableFuture<>();
+    private volatile boolean closed;
 
     private RockvilIOWorker(RegionStorageInfo info, Path folder, boolean syncWrites) {
         super(info, folder, syncWrites);
@@ -92,9 +100,10 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
-        if (this.closed.get()) {
-            return CompletableFuture.failedFuture(this.closedException());
-        }
+        return this.admit(() -> this.storeAdmitted(pos, supplier));
+    }
+
+    private CompletableFuture<Void> storeAdmitted(ChunkPos pos, Supplier<CompoundTag> supplier) {
         RecordKey key = this.key(pos);
         PendingWrite write = new PendingWrite(key);
         this.pendingWrites.compute(key, (ignored, previous) -> {
@@ -113,9 +122,10 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
-        if (this.closed.get()) {
-            return CompletableFuture.failedFuture(this.closedException());
-        }
+        return this.admit(() -> this.loadAdmitted(pos));
+    }
+
+    private CompletableFuture<Optional<CompoundTag>> loadAdmitted(ChunkPos pos) {
         RecordKey key = this.key(pos);
         this.readAhead(pos);
         CompletableFuture<byte[]> read = this.readBytes(key);
@@ -133,9 +143,10 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
-        if (this.closed.get()) {
-            return CompletableFuture.failedFuture(this.closedException());
-        }
+        return this.admit(() -> this.scanAdmitted(pos, visitor));
+    }
+
+    private CompletableFuture<Void> scanAdmitted(ChunkPos pos, StreamTagVisitor visitor) {
         this.readAhead(pos);
         CompletableFuture<Void> operation = this.readBytes(this.key(pos)).thenAccept(value -> {
             try {
@@ -151,11 +162,22 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Void> synchronize(boolean flush) {
-        CompletableFuture<Void> pending = this.awaitPendingOperations();
-        if (!flush) {
-            return pending;
+        Lock lock = this.lifecycle.readLock();
+        lock.lock();
+        try {
+            if (this.closed) {
+                // close() waits for everything and flushes; that is exactly what was asked for.
+                return this.closeCompletion;
+            }
+            CompletableFuture<Void> pending = this.awaitPendingOperations();
+            if (!flush) {
+                return pending;
+            }
+            // Tracked so close() cannot release RocksDB while this flush is still queued.
+            return this.track(pending.thenRunAsync(this::flush, RockvilExecutors.io()));
+        } finally {
+            lock.unlock();
         }
-        return pending.thenRunAsync(this::flush, RockvilExecutors.io());
     }
 
     @Override
@@ -165,19 +187,58 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public void close() throws IOException {
-        if (!this.closed.compareAndSet(false, true)) {
-            return;
-        }
+        Lock lock = this.lifecycle.writeLock();
+        lock.lock();
         try {
-            // New operations are rejected now; wait until everything already started (including
-            // read-ahead) has finished, so nothing touches RocksDB after the lease is released.
+            if (this.closed) {
+                lock.unlock();
+                lock = null;
+                // Another thread is closing; return once it is done, like a normal close would.
+                this.closeCompletion.join();
+                return;
+            }
+            this.closed = true;
+        } finally {
+            if (lock != null) {
+                lock.unlock();
+            }
+        }
+
+        Throwable failure = null;
+        try {
+            // No operation can be admitted any more, and every admitted one is already tracked.
+            // Wait for all of them (including read-ahead and queued flushes) so nothing touches
+            // RocksDB after the lease is released.
             while (!this.pendingOperations.isEmpty()) {
                 this.awaitPendingOperations().join();
             }
             this.flush();
+        } catch (Throwable e) {
+            failure = e;
+            throw e;
         } finally {
             this.writeOptions.close();
             this.databaseLease.close();
+            if (failure == null) {
+                this.closeCompletion.complete(null);
+            } else {
+                this.closeCompletion.completeExceptionally(failure);
+            }
+        }
+    }
+
+    private <T> CompletableFuture<T> admit(Supplier<CompletableFuture<T>> operation) {
+        Lock lock = this.lifecycle.readLock();
+        lock.lock();
+        try {
+            if (this.closed) {
+                return CompletableFuture.failedFuture(this.closedException());
+            }
+            return operation.get();
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -279,7 +340,8 @@ public final class RockvilIOWorker extends IOWorker {
     private CompletableFuture<byte[]> readBytes(RecordKey key) {
         PendingWrite pending = this.pendingWrites.get(key);
         if (pending != null) {
-            return this.readPending(key, pending);
+            // Tracked: if encoding failed this falls back to a RocksDB read.
+            return this.track(this.readPending(key, pending));
         }
         CompletableFuture<byte[]> cached = this.readCache.get(key);
         if (cached != null) {
@@ -297,7 +359,7 @@ public final class RockvilIOWorker extends IOWorker {
         if (pending != null) {
             this.readCache.remove(key, read);
             forwardValue(this.readPending(key, pending), read);
-            return read;
+            return this.track(read);
         }
 
         this.readCacheOrder.add(key);
@@ -348,10 +410,15 @@ public final class RockvilIOWorker extends IOWorker {
     }
 
     private void flush() {
-        try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
-            this.database.db().flush(options, this.database.columnFamilies().records);
-        } catch (RocksDBException e) {
-            throw new RockvilStorageException("Failed to flush Rockvil database", e);
+        // One waiting flush at a time per database (chunk, entities and POI workers share it).
+        // Concurrent waiting flushes of the same column family add nothing and could stall
+        // forever in RocksDB behind each other's write-stall checks.
+        synchronized (this.database) {
+            try (FlushOptions options = new FlushOptions().setWaitForFlush(true).setAllowWriteStall(true)) {
+                this.database.db().flush(options, this.database.columnFamilies().records);
+            } catch (RocksDBException e) {
+                throw new RockvilStorageException("Failed to flush Rockvil database", e);
+            }
         }
     }
 
