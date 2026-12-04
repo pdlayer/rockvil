@@ -1,22 +1,20 @@
 package com.pdlayer.rockvil.storage;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.Arrays;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.StreamTagVisitor;
@@ -27,50 +25,59 @@ import org.rocksdb.FlushOptions;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+/**
+ * RocksDB-backed replacement for the vanilla {@link IOWorker}.
+ *
+ * <p>The vanilla constructor is still run: it only allocates in-memory state (a lazily opened
+ * {@code RegionFileStorage} and an idle executor) and never touches region files, because every
+ * public method of {@link IOWorker} is overridden here.
+ *
+ * <p>Consistency rules:
+ * <ul>
+ *   <li>Every {@code store} registers itself as the newest pending write for its chunk before any
+ *   asynchronous work starts. Encoding runs in parallel, but only the newest pending write for a
+ *   key is ever written; an older write that is superseded completes together with the newer one.
+ *   Writes for one chunk therefore land in call order.</li>
+ *   <li>Reads see pending writes first, so a chunk that was just saved is never reloaded from the
+ *   older RocksDB value.</li>
+ *   <li>The read cache only holds values read from RocksDB. A store invalidates the key, and a
+ *   cache entry is only kept if no write for that key was pending when its read was started.</li>
+ * </ul>
+ */
 public final class RockvilIOWorker extends IOWorker {
     private static final Logger LOGGER = LoggerFactory.getLogger("Rockvil");
-    private static final Object UNSAFE = unsafe();
-    private static final Method ALLOCATE_INSTANCE = allocateInstanceMethod();
     private static final int MAX_READ_CACHE_ENTRIES = 4096;
     private static final int[][] READ_AHEAD_OFFSETS = {
         {1, 0}, {0, 1}, {-1, 0}, {0, -1}
     };
-    private RegionStorageInfo info;
-    private RockvilDatabaseRegistry.Lease databaseLease;
-    private RockvilDatabase database;
-    private WriteOptions writeOptions;
-    private Set<CompletableFuture<?>> pendingOperations;
-    private Queue<BufferedWrite> writeQueue;
-    private AtomicBoolean drainScheduled;
-    private ConcurrentHashMap<RecordKey, CompletableFuture<byte[]>> readCache;
-    private Queue<RecordKey> readCacheOrder;
 
-    private RockvilIOWorker() {
-        super(null, Path.of("."), false);
-    }
+    private final RegionStorageInfo info;
+    private final RockvilDatabaseRegistry.Lease databaseLease;
+    private final RockvilDatabase database;
+    private final WriteOptions writeOptions;
+    private final Set<CompletableFuture<?>> pendingOperations = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<RecordKey, PendingWrite> pendingWrites = new ConcurrentHashMap<>();
+    private final Queue<PendingWrite> writeQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean drainScheduled = new AtomicBoolean();
+    private final ConcurrentHashMap<RecordKey, CompletableFuture<byte[]>> readCache = new ConcurrentHashMap<>();
+    private final Queue<RecordKey> readCacheOrder = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger readCacheOrderSize = new AtomicInteger();
+    private final AtomicBoolean closed = new AtomicBoolean();
 
-    public static RockvilIOWorker create(RegionStorageInfo info, Path folder, boolean syncWrites) {
-        try {
-            RockvilIOWorker worker = (RockvilIOWorker) ALLOCATE_INSTANCE.invoke(UNSAFE, RockvilIOWorker.class);
-            worker.init(info, folder, syncWrites);
-            return worker;
-        } catch (ReflectiveOperationException e) {
-            throw new RockvilStorageException("Failed to allocate Rockvil worker", e);
-        }
-    }
-
-    private void init(RegionStorageInfo info, Path folder, boolean syncWrites) {
+    private RockvilIOWorker(RegionStorageInfo info, Path folder, boolean syncWrites) {
+        super(info, folder, syncWrites);
         this.info = info;
         this.databaseLease = openDatabase(info, folder);
         this.database = this.databaseLease.database();
         this.writeOptions = new WriteOptions().setSync(syncWrites);
-        this.pendingOperations = ConcurrentHashMap.newKeySet();
-        this.writeQueue = new ConcurrentLinkedQueue<>();
-        this.drainScheduled = new AtomicBoolean();
-        this.readCache = new ConcurrentHashMap<>();
-        this.readCacheOrder = new ConcurrentLinkedQueue<>();
         LOGGER.info("Using Rockvil storage for {} {} at {}", info.dimension().identifier(), info.type(), databasePath(folder));
+    }
+
+    public static RockvilIOWorker create(RegionStorageInfo info, Path folder, boolean syncWrites) {
+        return new RockvilIOWorker(info, folder, syncWrites);
     }
 
     @Override
@@ -85,20 +92,36 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Void> store(ChunkPos pos, Supplier<CompoundTag> supplier) {
-        CompletableFuture<Void> operation = CompletableFuture.supplyAsync(() -> {
-            try {
-                return this.prepareWrite(pos, supplier.get());
-            } catch (IOException | RocksDBException e) {
-                throw new RockvilStorageException("Failed to store " + this.info.type() + " at " + pos, e);
+        if (this.closed.get()) {
+            return CompletableFuture.failedFuture(this.closedException());
+        }
+        RecordKey key = this.key(pos);
+        PendingWrite write = new PendingWrite(key);
+        this.pendingWrites.compute(key, (ignored, previous) -> {
+            if (previous != null) {
+                // The previous write may now be skipped; whoever waits for it is released together
+                // with this one. Kept as a flat list so long supersede chains never recurse.
+                write.superseded = new Superseded(previous.completion, previous.superseded);
             }
-        }, RockvilExecutors.io()).thenCompose(this::enqueueWrite);
-        return this.track(operation);
+            return write;
+        });
+        this.readCache.remove(key);
+        this.track(write.completion);
+        CompletableFuture.runAsync(() -> this.encode(pos, write, supplier), RockvilExecutors.io());
+        return write.completion;
     }
 
     @Override
     public CompletableFuture<Optional<CompoundTag>> loadAsync(ChunkPos pos) {
+        if (this.closed.get()) {
+            return CompletableFuture.failedFuture(this.closedException());
+        }
+        RecordKey key = this.key(pos);
         this.readAhead(pos);
-        CompletableFuture<Optional<CompoundTag>> operation = this.readBytes(pos).thenApply(value -> {
+        CompletableFuture<byte[]> read = this.readBytes(key);
+        // The chunk is about to live in memory; keeping its serialized copy would only cost heap.
+        this.readCache.remove(key, read);
+        CompletableFuture<Optional<CompoundTag>> operation = read.thenApply(value -> {
             try {
                 return value == null ? Optional.empty() : Optional.of(RockvilNbtCodec.decode(value));
             } catch (IOException e) {
@@ -110,8 +133,11 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public CompletableFuture<Void> scanChunk(ChunkPos pos, StreamTagVisitor visitor) {
+        if (this.closed.get()) {
+            return CompletableFuture.failedFuture(this.closedException());
+        }
         this.readAhead(pos);
-        CompletableFuture<Void> operation = this.readBytes(pos).thenAccept(value -> {
+        CompletableFuture<Void> operation = this.readBytes(this.key(pos)).thenAccept(value -> {
             try {
                 if (value != null) {
                     RockvilNbtCodec.parse(value, visitor);
@@ -129,13 +155,7 @@ public final class RockvilIOWorker extends IOWorker {
         if (!flush) {
             return pending;
         }
-        return pending.thenRunAsync(() -> {
-            try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
-                this.database.db().flush(options, this.database.columnFamilies().records);
-            } catch (RocksDBException e) {
-                throw new RockvilStorageException("Failed to flush Rockvil database", e);
-            }
-        }, RockvilExecutors.io());
+        return pending.thenRunAsync(this::flush, RockvilExecutors.io());
     }
 
     @Override
@@ -145,32 +165,40 @@ public final class RockvilIOWorker extends IOWorker {
 
     @Override
     public void close() throws IOException {
+        if (!this.closed.compareAndSet(false, true)) {
+            return;
+        }
         try {
-            this.synchronize(true).join();
+            // New operations are rejected now; wait until everything already started (including
+            // read-ahead) has finished, so nothing touches RocksDB after the lease is released.
+            while (!this.pendingOperations.isEmpty()) {
+                this.awaitPendingOperations().join();
+            }
+            this.flush();
         } finally {
             this.writeOptions.close();
             this.databaseLease.close();
         }
     }
 
-    private BufferedWrite prepareWrite(ChunkPos pos, CompoundTag value) throws IOException, RocksDBException {
-        CompletableFuture<Void> completion = new CompletableFuture<>();
-        byte[] key = this.key(pos);
-        this.readCache.remove(new RecordKey(key));
-        if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {
-            completion.complete(null);
-            return new BufferedWrite(key, null, true, completion);
+    private void encode(ChunkPos pos, PendingWrite write, Supplier<CompoundTag> supplier) {
+        byte[] value;
+        try {
+            CompoundTag tag = supplier.get();
+            value = tag == null ? null : RockvilNbtCodec.encode(tag);
+        } catch (Throwable e) {
+            RockvilStorageException failure = new RockvilStorageException("Failed to store " + this.info.type() + " at " + pos, e);
+            write.encoded.completeExceptionally(failure);
+            this.finish(write, failure);
+            return;
         }
-        return new BufferedWrite(key, value == null ? null : RockvilNbtCodec.encode(value), value == null, completion);
-    }
-
-    private CompletableFuture<Void> enqueueWrite(BufferedWrite write) {
-        if (write.completion.isDone()) {
-            return write.completion;
+        write.encoded.complete(value);
+        if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {
+            this.finish(write, null);
+            return;
         }
         this.writeQueue.add(write);
         this.scheduleDrain();
-        return write.completion;
     }
 
     private void scheduleDrain() {
@@ -180,37 +208,34 @@ public final class RockvilIOWorker extends IOWorker {
     }
 
     private void drainWrites() {
-        List<BufferedWrite> inFlight = new ArrayList<>();
+        List<PendingWrite> inFlight = new ArrayList<>();
         try {
-            while (true) {
-                BufferedWrite first = this.writeQueue.poll();
-                if (first == null) {
-                    return;
-                }
+            PendingWrite write;
+            while ((write = this.writeQueue.poll()) != null) {
                 inFlight.clear();
                 try (WriteBatch batch = new WriteBatch()) {
-                    batchWrite(batch, first, inFlight);
-                    BufferedWrite write;
-                    while ((write = this.writeQueue.poll()) != null) {
-                        batchWrite(batch, write, inFlight);
+                    do {
+                        this.batchWrite(batch, write, inFlight);
+                    } while ((write = this.writeQueue.poll()) != null);
+                    if (!inFlight.isEmpty()) {
+                        this.database.db().write(this.writeOptions, batch);
                     }
-                    this.database.db().write(this.writeOptions, batch);
                 }
-                for (BufferedWrite write : inFlight) {
-                    write.completion.complete(null);
+                for (PendingWrite done : inFlight) {
+                    this.finish(done, null);
                 }
                 inFlight.clear();
             }
-        } catch (RocksDBException e) {
-            RockvilStorageException failure = new RockvilStorageException("Failed to drain Rockvil write buffer", e);
-            for (BufferedWrite write : inFlight) {
-                write.completion.completeExceptionally(failure);
+        } catch (RocksDBException | RuntimeException e) {
+            RockvilStorageException failure = new RockvilStorageException("Failed to write Rockvil " + this.info.type() + " records", e);
+            LOGGER.error("Rockvil write batch failed", failure);
+            for (PendingWrite failed : inFlight) {
+                this.finish(failed, failure);
             }
-            BufferedWrite write;
-            while ((write = this.writeQueue.poll()) != null) {
-                write.completion.completeExceptionally(failure);
+            PendingWrite failed;
+            while ((failed = this.writeQueue.poll()) != null) {
+                this.finish(failed, failure);
             }
-            throw failure;
         } finally {
             this.drainScheduled.set(false);
             if (!this.writeQueue.isEmpty()) {
@@ -219,60 +244,119 @@ public final class RockvilIOWorker extends IOWorker {
         }
     }
 
-    private void batchWrite(WriteBatch batch, BufferedWrite write, List<BufferedWrite> writes) throws RocksDBException {
-        if (write.delete) {
-            batch.delete(this.database.columnFamilies().records, write.key);
-        } else {
-            batch.put(this.database.columnFamilies().records, write.key, write.value);
+    private void batchWrite(WriteBatch batch, PendingWrite write, List<PendingWrite> inFlight) throws RocksDBException {
+        if (this.pendingWrites.get(write.key) != write) {
+            // Superseded by a newer store for the same chunk; that one completes this future.
+            return;
         }
-        writes.add(write);
+        byte[] value = write.encoded.join();
+        if (value == null) {
+            batch.delete(this.database.columnFamilies().records, write.key.bytes);
+        } else {
+            batch.put(this.database.columnFamilies().records, write.key.bytes, value);
+        }
+        inFlight.add(write);
     }
 
-    private CompletableFuture<byte[]> readBytes(ChunkPos pos) {
-        RecordKey key = new RecordKey(this.key(pos));
+    private void finish(PendingWrite write, Throwable failure) {
+        // Only drop the pending entry once RocksDB has the value, so readers never fall back to
+        // an older record in between.
+        this.pendingWrites.remove(write.key, write);
+        complete(write.completion, failure);
+        for (Superseded node = write.superseded; node != null; node = node.next) {
+            complete(node.completion, failure);
+        }
+    }
+
+    private static void complete(CompletableFuture<Void> future, Throwable failure) {
+        if (failure == null) {
+            future.complete(null);
+        } else {
+            future.completeExceptionally(failure);
+        }
+    }
+
+    private CompletableFuture<byte[]> readBytes(RecordKey key) {
+        PendingWrite pending = this.pendingWrites.get(key);
+        if (pending != null) {
+            return this.readPending(key, pending);
+        }
         CompletableFuture<byte[]> cached = this.readCache.get(key);
         if (cached != null) {
             return cached;
         }
-        CompletableFuture<byte[]> read = CompletableFuture.supplyAsync(() -> {
-            try {
-                return this.database.getRecord(key.bytes);
-            } catch (RocksDBException e) {
-                throw new RockvilStorageException("Failed to read " + this.info.type() + " at " + pos, e);
-            }
-        }, RockvilExecutors.io());
+
+        CompletableFuture<byte[]> read = new CompletableFuture<>();
         CompletableFuture<byte[]> previous = this.readCache.putIfAbsent(key, read);
         if (previous != null) {
             return previous;
         }
+        // A store may have registered between the first check and the cache insert. If so, its
+        // value wins and this entry must not be cached.
+        pending = this.pendingWrites.get(key);
+        if (pending != null) {
+            this.readCache.remove(key, read);
+            forwardValue(this.readPending(key, pending), read);
+            return read;
+        }
+
         this.readCacheOrder.add(key);
+        this.readCacheOrderSize.incrementAndGet();
         this.evictReadCache();
-        read.whenComplete((value, throwable) -> {
-            if (throwable != null) {
+        this.track(read);
+        CompletableFuture.runAsync(() -> {
+            try {
+                read.complete(this.database.getRecord(key.bytes));
+            } catch (Throwable e) {
                 this.readCache.remove(key, read);
+                read.completeExceptionally(new RockvilStorageException("Failed to read " + this.info.type() + " record", e));
             }
-        });
+        }, RockvilExecutors.io());
         return read;
+    }
+
+    private CompletableFuture<byte[]> readPending(RecordKey key, PendingWrite pending) {
+        // If encoding the pending value failed, nothing was written: fall back to RocksDB.
+        return pending.encoded.exceptionallyCompose(ignored -> this.readDirect(key));
+    }
+
+    private CompletableFuture<byte[]> readDirect(RecordKey key) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return this.database.getRecord(key.bytes);
+            } catch (RocksDBException e) {
+                throw new RockvilStorageException("Failed to read " + this.info.type() + " record", e);
+            }
+        }, RockvilExecutors.io());
     }
 
     private void readAhead(ChunkPos pos) {
         for (int[] offset : READ_AHEAD_OFFSETS) {
-            this.readBytes(new ChunkPos(pos.x() + offset[0], pos.z() + offset[1]));
+            this.readBytes(this.key(new ChunkPos(pos.x() + offset[0], pos.z() + offset[1])));
         }
     }
 
     private void evictReadCache() {
-        while (this.readCache.size() > MAX_READ_CACHE_ENTRIES) {
+        while (this.readCacheOrderSize.get() > MAX_READ_CACHE_ENTRIES) {
             RecordKey evicted = this.readCacheOrder.poll();
             if (evicted == null) {
                 return;
             }
+            this.readCacheOrderSize.decrementAndGet();
             this.readCache.remove(evicted);
         }
     }
 
-    private byte[] key(ChunkPos pos) {
-        return RockvilRecordKey.binary(this.info, pos);
+    private void flush() {
+        try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+            this.database.db().flush(options, this.database.columnFamilies().records);
+        } catch (RocksDBException e) {
+            throw new RockvilStorageException("Failed to flush Rockvil database", e);
+        }
+    }
+
+    private RecordKey key(ChunkPos pos) {
+        return new RecordKey(RockvilRecordKey.binary(this.info, pos));
     }
 
     private <T> CompletableFuture<T> track(CompletableFuture<T> operation) {
@@ -282,19 +366,47 @@ public final class RockvilIOWorker extends IOWorker {
     }
 
     private CompletableFuture<Void> awaitPendingOperations() {
-        CompletableFuture<?>[] operations = this.pendingOperations.toArray(CompletableFuture[]::new);
+        // Failures are reported to the callers of the individual operations; waiting must not
+        // stop early because one of them failed.
+        CompletableFuture<?>[] operations = this.pendingOperations.stream()
+            .map(operation -> operation.handle((ignored, throwable) -> null))
+            .toArray(CompletableFuture[]::new);
         return CompletableFuture.allOf(operations);
+    }
+
+    private RockvilStorageException closedException() {
+        return new RockvilStorageException("Rockvil " + this.info.type() + " worker is closed", null);
+    }
+
+    private static void forwardValue(CompletableFuture<byte[]> source, CompletableFuture<byte[]> target) {
+        source.whenComplete((value, throwable) -> {
+            if (throwable == null) {
+                target.complete(value);
+            } else {
+                target.completeExceptionally(unwrap(throwable));
+            }
+        });
+    }
+
+    private static Throwable unwrap(Throwable throwable) {
+        return throwable instanceof CompletionException && throwable.getCause() != null ? throwable.getCause() : throwable;
     }
 
     private static RockvilDatabaseRegistry.Lease openDatabase(RegionStorageInfo info, Path folder) {
         Path root = dimensionRoot(folder);
         Path databasePath = databasePath(folder);
+        RockvilDatabaseRegistry.Lease lease;
         try {
-            RockvilDatabaseRegistry.Lease lease = RockvilDatabaseRegistry.acquire(databasePath);
-            RockvilMcaImporter.importIfNeeded(info, folder, root, lease.database());
-            return lease;
+            lease = RockvilDatabaseRegistry.acquire(databasePath);
         } catch (RocksDBException e) {
             throw new RockvilStorageException("Failed to open Rockvil database at " + databasePath, e);
+        }
+        try {
+            RockvilMcaImporter.importIfNeeded(info, folder, root, lease.database());
+            return lease;
+        } catch (RuntimeException e) {
+            lease.close();
+            throw e;
         }
     }
 
@@ -306,27 +418,20 @@ public final class RockvilIOWorker extends IOWorker {
         return dimensionRoot(folder).resolve("rockvil");
     }
 
-    private static Object unsafe() {
-        try {
-            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-            Field field = unsafeClass.getDeclaredField("theUnsafe");
-            field.setAccessible(true);
-            return field.get(null);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
+    private static final class PendingWrite {
+        final RecordKey key;
+        /** Encoded NBT, or {@code null} when the record is deleted. */
+        final CompletableFuture<byte[]> encoded = new CompletableFuture<>();
+        final CompletableFuture<Void> completion = new CompletableFuture<>();
+        /** Older writes for the same key that this write replaced; set once, before publication. */
+        Superseded superseded;
+
+        PendingWrite(RecordKey key) {
+            this.key = key;
         }
     }
 
-    private static Method allocateInstanceMethod() {
-        try {
-            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-            return unsafeClass.getMethod("allocateInstance", Class.class);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
-
-    private record BufferedWrite(byte[] key, byte[] value, boolean delete, CompletableFuture<Void> completion) {
+    private record Superseded(CompletableFuture<Void> completion, Superseded next) {
     }
 
     private record RecordKey(byte[] bytes) {
