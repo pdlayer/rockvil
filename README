@@ -1,1 +1,1 @@
-Rockvil is a Fabric 26.2 world-storage mod that replaces Minecraft Anvil region files with RocksDB databases using ZSTD compression. It stores chunks, entities, and POI data under compact binary keys, supports dedicated servers, and imports legacy MCA worlds.
+Rockvil is a Fabric 26.3 world-storage mod that replaces Minecraft Anvil region files with RocksDB databases using ZSTD compression. It stores chunks, entities, and POI data under compact binary keys, supports dedicated servers, and imports legacy MCA worlds.
