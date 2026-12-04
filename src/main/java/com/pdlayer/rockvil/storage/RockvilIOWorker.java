@@ -189,19 +189,21 @@ public final class RockvilIOWorker extends IOWorker {
     public void close() throws IOException {
         Lock lock = this.lifecycle.writeLock();
         lock.lock();
+        boolean alreadyClosing;
         try {
-            if (this.closed) {
-                lock.unlock();
-                lock = null;
-                // Another thread is closing; return once it is done, like a normal close would.
-                this.closeCompletion.join();
-                return;
-            }
+            alreadyClosing = this.closed;
             this.closed = true;
         } finally {
-            if (lock != null) {
-                lock.unlock();
+            lock.unlock();
+        }
+        if (alreadyClosing) {
+            // Another thread is closing; return (or fail) once it is done, like a normal close would.
+            try {
+                this.closeCompletion.join();
+            } catch (CompletionException e) {
+                throw rethrow(unwrap(e));
             }
+            return;
         }
 
         Throwable failure = null;
@@ -215,16 +217,48 @@ public final class RockvilIOWorker extends IOWorker {
             this.flush();
         } catch (Throwable e) {
             failure = e;
-            throw e;
-        } finally {
-            this.writeOptions.close();
-            this.databaseLease.close();
-            if (failure == null) {
-                this.closeCompletion.complete(null);
-            } else {
-                this.closeCompletion.completeExceptionally(failure);
-            }
         }
+        // Each step runs even if an earlier one failed, and closeCompletion is always completed,
+        // so a second close() or synchronize() can never wait forever.
+        try {
+            this.writeOptions.close();
+        } catch (Throwable e) {
+            failure = merge(failure, e);
+        }
+        try {
+            this.databaseLease.close();
+        } catch (Throwable e) {
+            failure = merge(failure, e);
+        }
+        if (failure == null) {
+            this.closeCompletion.complete(null);
+            return;
+        }
+        this.closeCompletion.completeExceptionally(failure);
+        throw rethrow(failure);
+    }
+
+    private static Throwable merge(Throwable first, Throwable next) {
+        if (first == null) {
+            return next;
+        }
+        if (first != next) {
+            first.addSuppressed(next);
+        }
+        return first;
+    }
+
+    private static IOException rethrow(Throwable failure) {
+        if (failure instanceof IOException io) {
+            return io;
+        }
+        if (failure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        return new IOException("Failed to close Rockvil worker", failure);
     }
 
     private <T> CompletableFuture<T> admit(Supplier<CompletableFuture<T>> operation) {
